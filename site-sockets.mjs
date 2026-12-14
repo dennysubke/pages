@@ -6,6 +6,7 @@ import { once } from 'node:events';
 
 const directory = process.env.TOR_SITE_SOCKET_DIR || '/site-socket';
 const listeners = new Map();
+export const siteSocketCount = () => listeners.size;
 
 // This directory belongs to a single Pages instance. Remove only our stale
 // sockets, including the legacy endpoint, never files, directories or links.

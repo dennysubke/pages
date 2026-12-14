@@ -243,6 +243,7 @@ try {
   const secondPath = targetFor(secondHost);
   assert.notEqual(firstPath, secondPath);
   assert.equal(activeOnions.size, 2);
+  assert.equal((await fetch(base + '/api/system').then(res => res.json())).managed_tor.active_services, 2);
   assert.equal(existsSync(siteSocket), false);
 
   for (const host of [firstHost, secondHost, onionHost, 'localhost', 'example.invalid']) {

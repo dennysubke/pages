@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import net from 'node:net';
-import { cleanSiteSockets, closeSiteSocket, closeSiteSockets, hasSiteSocket, openSiteSocket } from './site-sockets.mjs';
+import { cleanSiteSockets, siteSocketCount, closeSiteSocket, closeSiteSockets, hasSiteSocket, openSiteSocket } from './site-sockets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -221,7 +221,7 @@ function systemInfo(req) {
       network_liveness: torRuntime.network_liveness,
       last_error: torRuntime.last_error,
       last_checked_at: torRuntime.last_checked_at,
-      active_services: activeOnionServices.size
+      active_services: siteSocketCount()
     }
   };
 }
