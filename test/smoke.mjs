@@ -291,8 +291,9 @@ try {
   activeOnions.set(firstHost.split('.')[0], siteSocket);
   child = startPages();
   await waitForServer();
-  for (let i = 0; i < 80 && (targetFor(firstHost) === siteSocket || !targetFor(firstHost) ||
-    !targetFor(secondHost) || !existsSync(targetFor(secondHost))); i++) {
+  for (let i = 0; i < 80; i++) {
+    const status = await fetch(base + '/api/system').then(res => res.json());
+    if (status.managed_tor.active_services === 2) break;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   const restored = targetFor(firstHost);

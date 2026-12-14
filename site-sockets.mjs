@@ -12,9 +12,9 @@ export const siteSocketCount = () => listeners.size;
 // sockets, including the legacy endpoint, never files, directories or links.
 export function cleanSiteSockets() {
   if (!path.isAbsolute(directory) || !/^[a-zA-Z0-9_./-]+$/.test(directory)) return;
-  for (const name of readdirSync(directory, { withFileTypes: true })) {
-    if (name.isSocket() && /^(?:pages|site-[a-f0-9]{32})\.sock$/.test(name)) {
-      unlinkSync(path.join(directory, name));
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isSocket() && /^(?:pages|site-[a-f0-9]{32})\.sock$/.test(entry.name)) {
+      unlinkSync(path.join(directory, entry.name));
     }
   }
 }
