@@ -11,7 +11,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
@@ -19,10 +23,84 @@ jobs:
         with:
           persist-credentials: false
       - name: Build native web image
-        run: docker build -t pages:test .
+        run: |
+          docker build --provenance=false -t pages:test \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$(jq -r .version package.json)" .
       - name: Check syntax and run all tests
         run: |
           docker run --rm --network none -v "$PWD/test:/app/test:ro" pages:test \
             sh -ec 'npm run check && npm test'
       - name: Upgrade from Pages 0.1.2 with offline Tor and restart
         run: bash test/upgrade.sh pages:test
+      - name: Save tested release image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'Release Pages ')
+        run: docker save -o "$RUNNER_TEMP/${{ matrix.arch }}.tar" pages:test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'Release Pages ')
+        with:
+          name: pages-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          retention-days: 1
+
+  release:
+    if: github.repository == 'dennysubke/pages' && github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'Release Pages ')
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: pages-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
+      - name: Publish the two verified platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(git log -1 --format=%s)" == "Release Pages $version" ]]
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 1
+          fi
+          if [[ -n "$DOCKERHUB_TOKEN" && "$DOCKERHUB_USERNAME" == 'dennysubke' ]]; then
+            image=dennysubke/pages
+            echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          else
+            image=ghcr.io/dennysubke/pages
+            echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fi
+          refs=()
+          for arch in amd64 arm64; do
+            docker load -i "$RUNNER_TEMP/images/$arch.tar"
+            docker image inspect pages:test | jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" '
+              .[0] | .Architecture == $arch and .Os == "linux" and .Config.Labels["org.opencontainers.image.revision"] == $sha'
+            tag="$image:$GITHUB_SHA-$arch"
+            docker tag pages:test "$tag"
+            docker push "$tag"
+            refs+=("$tag")
+            docker image rm pages:test
+          done
+          docker buildx imagetools create -t "$image:$version" "${refs[@]}"
+          docker buildx imagetools inspect --raw "$image:$version" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+          digest=$(docker buildx imagetools inspect "$image:$version" | awk '$1=="Digest:" && !d {d=$2} END {print d}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "Published $image:$version@$digest"
+          awk 'NR > 2 && /^## / {if (inrelease) exit; inrelease=1; next} inrelease' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          printf '\n### Images for Linux AMD64 and ARM64\n\n- `%s`\n- `%s`\n' \
+            "$image:$version@$digest" \
+            'dennysubke/pages-tor:0.1.2@sha256:75d8ae51f56485c80b9ee611aec7311229f3958af9b253f676af3086b384fd38' >> "$RUNNER_TEMP/notes.md"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "Pages $version" --notes-file "$RUNNER_TEMP/notes.md"

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3] - 2026-12-14
+
+### Privacy
+
+- Each independent Onion address now serves only its own published website.
+- Pages restores existing Onion addresses with their saved keys after an update or restart. No manual migration is needed with the default settings.
+- Disabling an address closes its website connection even when the Tor controller is unavailable. Replacing an address retires the previous connection.
+
 ## [0.1.2] - 2026-07-27
 
 ### Added

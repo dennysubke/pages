@@ -1,133 +1,31 @@
-# Pages 0.1.2 – Build and Umbrel installation
+# Pages 0.1.3 on Umbrel
 
-This package contains Pages 0.1.2, a focused maintenance release that removes an unintended vertical scrollbar from the website detail tabs.
+## Install or update
 
-Pages now uses two containers in addition to Umbrel's app proxy:
+Use the Umbrel App Store entry for the same installation. Select **Update** to keep your sites, settings, backups and Onion keys. Keep a protected backup of the full app data directory. Uninstalling Pages can remove these data.
 
-- `web` — dashboard, templates, editor, static websites, and Onion-service management
-- `tor` — dedicated Tor process for independent per-site Onion v3 addresses
+After updating, open **Sharing** for a published site. Its previous independent address should reappear once Tor is ready. If **Restore services after startup** is switched off, select **Enable** to resume service with the existing key. **Regenerate** changes the address permanently.
 
-The shared Onion address supplied by Umbrel remains available and unchanged.
+The app uses the Umbrel app proxy, a web container and the existing Tor sidecar. The dashboard still listens on the internal web port. The shared Umbrel Onion address and local links keep their existing paths.
 
-## Included folders
+## Package maintainers
 
-```text
-pages-project/
-├── source/                    # Source for both Docker images
-│   ├── Dockerfile             # Pages web image
-│   ├── Dockerfile.tor         # Pages Tor image
-│   └── tor/                   # Tor configuration and entrypoint
-├── umbrel/denny-pages/        # Umbrel Community App Store package
-└── assets/                    # Logo and gallery screenshots
-```
+Use the web image and multi-platform digest from the [Pages release](https://github.com/dennysubke/pages/releases/tag/v0.1.3). The compatible Tor sidecar remains `dennysubke/pages-tor:0.1.2`. Keep both images pinned to their multi-platform digests.
 
-## 1. Optional local checks
+Keep the existing volume mounts, including `/site-socket` in both containers. Tor mounts this directory read-only. The web service needs write access. Both processes run with UID and GID 1000. Keep `TOR_SITE_SOCKET_DIR=/site-socket` and remove the obsolete `TOR_ONION_TARGET` variable.
 
-These checks require Node.js 22.5 or newer on Windows. The Docker images already contain their required runtimes, so `npm: command not found` on the Windows host does not prevent the images from building.
-
-From the extracted `source` folder:
+To run the Linux checks from this repository, use Node.js 22.16 or later and Docker.
 
 ```bash
 npm run check
 npm test
+docker build -t pages:test .
+bash test/upgrade.sh pages:test
 ```
 
-The tests validate the templates, site creation, draft protection, local and shared Onion links, QR generation, modal behavior, and the independent Onion lifecycle using a simulated authenticated Tor control socket.
+The upgrade check uses disposable volumes and an offline Tor container. It creates two websites in 0.1.2, upgrades the web container with Tor still running, then restarts both services and verifies the addresses and site content.
 
-## 2. Build and push both multiarch images
-
-Sign in to Docker Hub:
-
-```bash
-docker login
-```
-
-From `~/pages-project/source` run:
-
-```bash
-chmod +x build-and-pin.sh docker-entrypoint.sh tor/entrypoint.sh
-./build-and-pin.sh ../umbrel/denny-pages/docker-compose.yml
-```
-
-The script deliberately builds without cache and performs the following actions:
-
-1. Creates or reuses the Buildx builder `pages-builder`.
-2. Builds `linux/amd64` and `linux/arm64` for the Pages web image.
-3. Pushes `dennysubke/pages:0.1.2` and `dennysubke/pages:latest`.
-4. Builds `linux/amd64` and `linux/arm64` for the Tor sidecar.
-5. Pushes `dennysubke/pages-tor:0.1.2` and `dennysubke/pages-tor:latest`.
-6. Reads both multiarch digests.
-7. Pins both image references in `../umbrel/denny-pages/docker-compose.yml`.
-
-Verify both published manifests:
-
-```bash
-docker buildx imagetools inspect dennysubke/pages:0.1.2
-docker buildx imagetools inspect dennysubke/pages-tor:0.1.2
-```
-
-The Umbrel compose file should then contain two pinned references:
-
-```yaml
-image: dennysubke/pages-tor:0.1.2@sha256:TOR_MULTIARCH_DIGEST
-```
-
-```yaml
-image: dennysubke/pages:0.1.2@sha256:WEB_MULTIARCH_DIGEST
-```
-
-Do not manually reuse the digest of an earlier Pages build.
-
-## 3. Publish the source repository
-
-Create an empty GitHub repository named `pages`, then run from the `source` folder:
-
-```bash
-git init
-git add .
-git commit -m "Initial Pages release"
-git branch -M master
-git remote add origin https://github.com/dennysubke/pages.git
-git push -u origin master
-```
-
-## 4. Publish the Gallery assets
-
-Copy the files from `pages-project/assets` into:
-
-```text
-dennys-umbrel-app-gallery/denny-pages/
-```
-
-The final files are:
-
-```text
-logo.png
-1.jpg
-2.jpg
-3.jpg
-```
-
-Commit and push the Gallery repository.
-
-## 5. Add Pages to the Community App Store
-
-Only copy the Umbrel package after the build script has pinned both image digests:
-
-```bash
-rm -rf /c/PATH/TO/dennys-umbrel-app-store/denny-pages
-cp -R ../umbrel/denny-pages /c/PATH/TO/dennys-umbrel-app-store/denny-pages
-```
-
-Then commit and push your App Store repository.
-
-## 6. Install or replace the test installation
-
-Because the compose topology now includes a new `tor` service, the cleanest approach for an unpublished test installation is:
-
-1. Uninstall the current Pages test installation.
-2. Update the Community App Store.
-3. Install Pages again.
+## Verify the installation
 
 All three containers should be running:
 
@@ -150,7 +48,7 @@ sudo docker logs --tail=100 denny-pages_web_1
 sudo docker logs --tail=100 denny-pages_tor_1
 ```
 
-## 7. Use an independent Onion address
+## Use an independent Onion address
 
 1. Create or open a website.
 2. Open its **Sharing** tab.
@@ -176,7 +74,7 @@ The controls behave as follows:
 
 The dedicated Tor sidecar means independent addresses do not require Umbrel Remote Tor to be enabled. The sidecar still requires normal outbound internet access so it can connect to the Tor network.
 
-## 8. Shared Umbrel Onion address
+## Shared Umbrel Onion address
 
 When Umbrel provides `APP_HIDDEN_SERVICE`, Pages also displays the original shared app Onion address:
 
@@ -186,7 +84,7 @@ http://<pages-umbrel-address>.onion/p/my-website/
 
 This remains separate from the new website-specific address. Both publishing methods may be used at the same time.
 
-## 9. Persistent Onion identity
+## Persistent Onion identity
 
 The private identity key for each site is stored under the Pages application data directory:
 
@@ -202,7 +100,7 @@ ${APP_DATA_DIR}/tor/state
 
 The identity key keeps the Onion address stable across container restarts, Umbrel restarts, and image updates. Protect backups of the complete app-data directory. A normal website ZIP export does not include the Onion key.
 
-## 10. Custom domain
+## Custom domain
 
 Configure a reverse proxy with:
 
@@ -214,7 +112,7 @@ Protocol: http
 
 Preserve the incoming `Host` header, then add the hostname in the website's **Sharing** tab.
 
-## 11. Troubleshooting
+## Troubleshooting
 
 ### Independent Onion remains on Waiting
 
@@ -244,7 +142,7 @@ Tor may need a few minutes to bootstrap after the first installation. The Pages 
 
 Do not add `user: "1000:1000"` to either service. Each container briefly initializes its bind mounts and then drops permanently to UID/GID `1000:1000`.
 
-If an older test installation left incompatible ownership behind, reinstalling the unpublished test app is preferable. For the web data mount, the exact host path can also be repaired once:
+If an older installation has incompatible ownership, check the exact host path for the web data mount before repairing it.
 
 ```bash
 DATA_PATH="$(sudo docker inspect denny-pages_web_1 --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}')"

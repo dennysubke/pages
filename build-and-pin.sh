@@ -2,12 +2,12 @@
 set -euo pipefail
 
 WEB_IMAGE="dennysubke/pages"
-TOR_IMAGE="dennysubke/pages-tor"
-VERSION="0.1.2"
+VERSION="$(awk -F '"' '/"version":/ {print $4; exit}' package.json)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 COMPOSE_FILE="${1:-../umbrel/denny-pages/docker-compose.yml}"
 BUILDER="pages-builder"
 
-for required in "$COMPOSE_FILE" Dockerfile Dockerfile.tor tor/torrc tor/entrypoint.sh; do
+for required in "$COMPOSE_FILE" Dockerfile server.mjs site-sockets.mjs; do
   if [[ ! -e "$required" ]]; then
     echo "Required file not found: $required" >&2
     exit 1
@@ -54,7 +54,7 @@ pin_image() {
   local image="$1"
   local digest="$2"
   sed -i -E \
-    "s#^([[:space:]]*)image: ${image}:${VERSION}(@sha256:[0-9a-f]+)?#\\1image: ${image}:${VERSION}@${digest}#" \
+    "s#^([[:space:]]*)image: (ghcr.io/)?${image}:[0-9.]+(@sha256:[0-9a-f]+)?#\\1image: ${image}:${VERSION}@${digest}#" \
     "$COMPOSE_FILE"
 
   if ! grep -qF "image: ${image}:${VERSION}@${digest}" "$COMPOSE_FILE"; then
@@ -64,30 +64,12 @@ pin_image() {
 }
 
 build_image "$WEB_IMAGE" "Dockerfile"
-build_image "$TOR_IMAGE" "Dockerfile.tor"
 
+# The unchanged Tor sidecar stays pinned to its verified release.
 WEB_DIGEST="$(read_digest "$WEB_IMAGE")"
-TOR_DIGEST="$(read_digest "$TOR_IMAGE")"
-
-for digest in "$WEB_DIGEST" "$TOR_DIGEST"; do
-  if [[ -z "$digest" || "$digest" != sha256:* ]]; then
-    echo "Could not determine one of the multiarch digests." >&2
-    exit 1
-  fi
-done
-
-echo
-echo "Published Pages digest:     $WEB_DIGEST"
-echo "Published Pages Tor digest: $TOR_DIGEST"
-
-if [[ -f "$COMPOSE_FILE" ]]; then
-  pin_image "$WEB_IMAGE" "$WEB_DIGEST"
-  pin_image "$TOR_IMAGE" "$TOR_DIGEST"
-  echo "Pinned both images in $COMPOSE_FILE"
-else
-  echo "Compose file not found: $COMPOSE_FILE" >&2
-  echo "Use these image references manually:" >&2
-  echo "$WEB_IMAGE:$VERSION@$WEB_DIGEST" >&2
-  echo "$TOR_IMAGE:$VERSION@$TOR_DIGEST" >&2
+if [[ ! "$WEB_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "Could not determine the multiarch digest." >&2
   exit 1
 fi
+pin_image "$WEB_IMAGE" "$WEB_DIGEST"
+echo "Pinned $WEB_IMAGE:$VERSION@$WEB_DIGEST in $COMPOSE_FILE"
