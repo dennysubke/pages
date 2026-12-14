@@ -461,7 +461,7 @@ function settingsView() {
       <section class="panel setting-section" id="setting-security"><div class="panel-head"><div><h3>Security and status</h3><p>Review access points and operational information.</p></div></div><div class="settings-status-grid">
         <div><span>${icon('wifi')}</span><strong>Local access</strong><small>${escapeHtml(access.local_origin || location.origin)}</small></div>
         <div><span>${icon('tor')}</span><strong>Umbrel Onion</strong><small>${escapeHtml(access.onion_origin || (access.onion_pending ? 'Waiting for Umbrel' : 'Unavailable'))}</small></div>
-        <div><span>${icon('server')}</span><strong>Pages version</strong><small>${escapeHtml(state.system?.version || '0.1.2')}</small></div>
+        <div><span>${icon('server')}</span><strong>Pages version</strong><small>${escapeHtml(state.system?.version || '0.1.3')}</small></div>
         <div><span>${icon('harddrive')}</span><strong>Content storage</strong><small>${formatBytes(totals.storage || 0)}</small></div>
       </div></section>
     </div>

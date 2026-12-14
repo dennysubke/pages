@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import net from 'node:net';
+import { cleanSiteSockets, closeSiteSocket, closeSiteSockets, hasSiteSocket, openSiteSocket } from './site-sockets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -23,15 +24,12 @@ const MAX_UPLOAD_BYTES = Number.parseInt(process.env.MAX_UPLOAD_BYTES || String(
 const MAX_EXTRACTED_BYTES = Number.parseInt(process.env.MAX_EXTRACTED_BYTES || String(MAX_UPLOAD_BYTES * 5), 10);
 const ADMIN_PASSWORD = process.env.PAGES_ADMIN_PASSWORD || process.env.APP_PASSWORD || '';
 const DISABLE_AUTH = process.env.PAGES_DISABLE_AUTH === 'true';
-const APP_VERSION = '0.1.2';
+const APP_VERSION = JSON.parse(readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
 const APP_HIDDEN_SERVICE_RAW = process.env.APP_HIDDEN_SERVICE || process.env.PAGES_HIDDEN_SERVICE || '';
 const DEVICE_DOMAIN_NAME_RAW = process.env.DEVICE_DOMAIN_NAME || process.env.PAGES_DEVICE_DOMAIN || '';
 const PUBLIC_PORT = Number.parseInt(process.env.PAGES_PUBLIC_PORT || '8377', 10);
 const TOR_CONTROL_SOCKET = process.env.TOR_CONTROL_SOCKET || '/tor-control/control';
 const TOR_CONTROL_COOKIE = process.env.TOR_CONTROL_COOKIE || '/tor-control/control.authcookie';
-const TOR_ONION_TARGET_RAW = process.env.TOR_ONION_TARGET || 'unix:/site-socket/pages.sock';
-const TOR_ONION_TARGET = /^(?:[a-zA-Z0-9_.-]+:\d+|unix:\/[a-zA-Z0-9_./-]+)$/.test(TOR_ONION_TARGET_RAW) ? TOR_ONION_TARGET_RAW : 'unix:/site-socket/pages.sock';
-const TOR_SITE_SOCKET = TOR_ONION_TARGET.startsWith('unix:') ? TOR_ONION_TARGET.slice('unix:'.length) : '';
 const TOR_RECONCILE_INTERVAL_MS = Math.max(10000, Number.parseInt(process.env.TOR_RECONCILE_INTERVAL_MS || '30000', 10));
 
 for (const dir of [DATA_DIR, SITES_DIR, BACKUPS_DIR, TMP_DIR, TOR_KEYS_DIR]) mkdirSync(dir, { recursive: true });
@@ -252,7 +250,7 @@ function safeJoin(root, relative = '') {
   const parts = path.relative(resolvedRoot, target).split(path.sep).filter(Boolean);
   for (const part of parts) {
     current = path.join(current, part);
-    if (existsSync(current) && lstatSync(current).isSymbolicLink()) throw clientError('Symbolic links are not supported');
+    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw clientError('Symbolic links are not supported');
   }
   return target;
 }
@@ -265,7 +263,13 @@ function domainsForSite(siteId) {
   return db.prepare('SELECT hostname FROM domains WHERE site_id = ? ORDER BY hostname').all(siteId).map((row) => row.hostname);
 }
 
-const activeOnionServices = new Set();
+// A reconcile pass and a user action must never race to bind the same identity.
+let onionQueue = Promise.resolve();
+function runOnionTask(task) {
+  const result = onionQueue.then(task);
+  onionQueue = result.catch(() => {});
+  return result;
+}
 const torRuntime = {
   available: false,
   state: 'waiting',
@@ -282,8 +286,7 @@ function onionKeyPath(siteId) {
 function onionForSite(siteId) {
   const row = db.prepare('SELECT * FROM onion_services WHERE site_id = ?').get(siteId);
   if (!row) return { created: false, enabled: false, hostname: '', url: '', state: 'not_created', ready: false, last_error: '' };
-  const serviceId = row.hostname.replace(/\.onion$/, '');
-  const ready = Boolean(row.enabled) && activeOnionServices.has(serviceId) && torRuntime.state === 'ready';
+  const ready = Boolean(row.enabled) && torRuntime.state === 'ready' && hasSiteSocket(siteId, row.hostname);
   let state = row.state || 'starting';
   if (!row.enabled) state = 'disabled';
   else if (ready) state = 'ready';
@@ -334,13 +337,22 @@ function getSiteByHost(host) {
   return serializeSite(row);
 }
 
-function getSiteByIndependentOnionHost(host) {
-  const row = db.prepare(`
-    SELECT s.* FROM sites s
-    JOIN onion_services o ON o.site_id = s.id
-    WHERE o.hostname = ? AND o.enabled = 1
-  `).get(host);
-  return serializeSite(row);
+// This handler is the entire request surface for a dedicated site socket.
+// The binding supplies both identifiers. Never use request headers to select a site.
+function serveIndependentSite(req, res, siteId, hostname) {
+  const site = db.prepare(`
+    SELECT s.* FROM sites s JOIN onion_services o ON o.site_id = s.id
+    WHERE s.id = ? AND s.published = 1 AND o.enabled = 1 AND o.hostname = ?
+  `).get(siteId, hostname);
+  if (!site || !parseStoredSetting('independent_onion_enabled')) return text(res, 404, 'Not found');
+  if (!req.url.startsWith('/') || req.url.startsWith('//')) return text(res, 400, 'Invalid path');
+  const { pathname } = new URL(req.url, 'http://localhost');
+  let relative;
+  try { relative = safeRelative(pathname); }
+  catch { return text(res, 400, 'Invalid path'); }
+  // Reject reserved routes before static files, custom error pages or SPA fallback.
+  if (/^(?:admin|api|p|template-preview)(?:\/|$)/i.test(relative)) return text(res, 404, 'Not found');
+  return serveSite(req, res, site, pathname.slice(1), pathname);
 }
 
 function isBlockedIndependentOnionHost(host) {
@@ -583,8 +595,8 @@ async function torNetworkStatus() {
   };
 }
 
-async function addOnionService(key = 'NEW:ED25519-V3') {
-  const lines = await torCommand(`ADD_ONION ${key} Flags=Detach Port=80,${TOR_ONION_TARGET}`);
+async function addOnionService(binding, key = 'NEW:ED25519-V3') {
+  const lines = await torCommand(`ADD_ONION ${key} Flags=Detach Port=80,unix:${binding.path}`);
   const serviceId = torReplyValue(lines, 'ServiceID').toLowerCase();
   const privateKey = torReplyValue(lines, 'PrivateKey');
   if (!/^[a-z2-7]{56}$/.test(serviceId)) throw new Error('Tor did not return a valid Onion address');
@@ -598,7 +610,6 @@ async function removeOnionService(hostname) {
   catch (error) {
     if (!/not found|unknown|not recognized/i.test(error.message)) throw error;
   }
-  activeOnionServices.delete(serviceId);
 }
 
 function updateOnionRow(siteId, values) {
@@ -619,42 +630,62 @@ function updateOnionRow(siteId, values) {
   }
 }
 
+function shouldRunOnion(siteId) {
+  if (!parseStoredSetting('independent_onion_enabled')) return false;
+  const site = db.prepare('SELECT published FROM sites WHERE id = ?').get(siteId);
+  return site && (site.published || !parseStoredSetting('onion_published_only'));
+}
+
 async function activateStoredOnion(siteId, active = null) {
   const row = db.prepare('SELECT * FROM onion_services WHERE site_id = ?').get(siteId);
-  if (!row || !row.enabled) return;
+  if (!row?.enabled || !shouldRunOnion(siteId)) return;
   const expectedId = onionServiceId(row.hostname);
   const detached = active || await detachedOnionServices();
-  if (detached.has(expectedId)) {
-    activeOnionServices.add(expectedId);
-    updateOnionRow(siteId, { state: 'starting', last_error: '' });
-    return;
-  }
+  if (detached.has(expectedId) && hasSiteSocket(siteId, row.hostname)) return;
+  closeSiteSocket(siteId);
   const key = readOnionPrivateKey(siteId);
-  const created = await addOnionService(key);
-  if (created.serviceId !== expectedId) throw new Error('The stored Onion key does not match its address');
-  activeOnionServices.add(created.serviceId);
-  updateOnionRow(siteId, { state: 'starting', last_error: '' });
+  // Tor may have outlived the web process. A detached ID does not prove that
+  // its target is still valid. Re-register it once using the existing key.
+  if (detached.has(expectedId)) await removeOnionService(row.hostname);
+  const binding = await openSiteSocket(siteId, serveIndependentSite);
+  try {
+    const created = await addOnionService(binding, key);
+    if (created.serviceId !== expectedId) {
+      await removeOnionService(created.hostname).catch(() => {});
+      throw new Error('The stored Onion key does not match its address');
+    }
+    binding.activate(row.hostname);
+  } catch (error) {
+    binding.close();
+    throw error;
+  }
 }
 
 async function createIndependentOnion(siteId, regenerate = false) {
+  if (!parseStoredSetting('independent_onion_enabled')) throw clientError('Independent Onion services are disabled', 403);
+  if (!getSite(siteId)) throw clientError('Website not found', 404);
   const current = db.prepare('SELECT * FROM onion_services WHERE site_id = ?').get(siteId);
   if (current && !regenerate) throw clientError('This website already has an independent Onion address', 409);
-  if (current?.hostname) {
-    rememberRetiredOnion(current.hostname);
-    try { await removeOnionService(current.hostname); } catch {}
-  }
-  const created = await addOnionService();
-  if (!created.privateKey) {
-    await removeOnionService(created.hostname).catch(() => {});
-    throw new Error('Tor did not return the private key for the new Onion address');
-  }
+  const binding = await openSiteSocket(siteId, serveIndependentSite);
+  let created;
   try {
+    created = await addOnionService(binding);
+    if (!created.privateKey) throw new Error('Tor did not return the private key for the new Onion address');
     writeOnionPrivateKey(siteId, created.privateKey);
     updateOnionRow(siteId, { hostname: created.hostname, enabled: true, state: 'starting', last_error: '' });
-    activeOnionServices.add(created.serviceId);
+    binding.activate(created.hostname);
   } catch (error) {
-    await removeOnionService(created.hostname).catch(() => {});
+    binding.close();
+    if (created) await removeOnionService(created.hostname).catch(() => {});
     throw error;
+  }
+  if (current?.hostname) {
+    rememberRetiredOnion(current.hostname);
+    await removeOnionService(current.hostname).catch(() => {});
+  }
+  if (!shouldRunOnion(siteId)) {
+    closeSiteSocket(siteId);
+    await removeOnionService(created.hostname).catch(() => {});
   }
   return onionForSite(siteId);
 }
@@ -664,6 +695,7 @@ async function setIndependentOnionEnabled(siteId, enabled) {
   if (!row) throw clientError('This website does not have an independent Onion address', 404);
   if (!enabled) {
     updateOnionRow(siteId, { enabled: false, state: 'disabled', last_error: '' });
+    closeSiteSocket(siteId);
     try { await removeOnionService(row.hostname); } catch (error) {
       updateOnionRow(siteId, { enabled: false, state: 'disabled', last_error: error.message });
     }
@@ -679,35 +711,40 @@ async function setIndependentOnionEnabled(siteId, enabled) {
   return onionForSite(siteId);
 }
 
-let reconcileRunning = false;
 async function reconcileOnionServices() {
-  if (reconcileRunning) return;
-  reconcileRunning = true;
   torRuntime.last_checked_at = now();
+  const rows = db.prepare('SELECT * FROM onion_services ORDER BY site_id').all();
+  // Local revocation must also work while the Tor controller is offline.
+  for (const row of rows) {
+    if (!row.enabled || !shouldRunOnion(row.site_id)) closeSiteSocket(row.site_id);
+  }
   try {
     const detached = await detachedOnionServices();
     const network = await torNetworkStatus();
-    activeOnionServices.clear();
-    for (const serviceId of detached) activeOnionServices.add(serviceId);
     torRuntime.available = true;
     torRuntime.state = network.ready ? 'ready' : 'starting';
     torRuntime.bootstrap_progress = network.progress;
     torRuntime.network_liveness = network.liveness;
     torRuntime.last_error = '';
 
-    const rows = db.prepare('SELECT * FROM onion_services ORDER BY site_id').all();
-    for (const row of rows) {
-      const serviceId = onionServiceId(row.hostname);
-      if (!row.enabled) {
-        if (detached.has(serviceId)) await removeOnionService(row.hostname);
-        updateOnionRow(row.site_id, { enabled: false, state: 'disabled', last_error: '' });
-        continue;
+    for (const serviceId of detached) {
+      const hostname = `${serviceId}.onion`;
+      if (db.prepare('SELECT 1 FROM onion_tombstones WHERE hostname = ?').get(hostname)) {
+        await removeOnionService(hostname).catch(() => {});
       }
+    }
+    for (const row of rows) {
       try {
+        if (!row.enabled || !shouldRunOnion(row.site_id)) {
+          closeSiteSocket(row.site_id);
+          if (detached.has(onionServiceId(row.hostname))) await removeOnionService(row.hostname);
+          updateOnionRow(row.site_id, { state: 'disabled', last_error: '' });
+          continue;
+        }
         await activateStoredOnion(row.site_id, detached);
-        updateOnionRow(row.site_id, { enabled: true, state: network.ready ? 'ready' : 'starting', last_error: '' });
+        updateOnionRow(row.site_id, { state: network.ready ? 'ready' : 'starting', last_error: '' });
       } catch (error) {
-        updateOnionRow(row.site_id, { enabled: true, state: 'error', last_error: error.message });
+        updateOnionRow(row.site_id, { state: 'error', last_error: error.message });
       }
     }
   } catch (error) {
@@ -716,10 +753,8 @@ async function reconcileOnionServices() {
     torRuntime.bootstrap_progress = 0;
     torRuntime.network_liveness = 'unknown';
     torRuntime.last_error = error.message;
-    activeOnionServices.clear();
   } finally {
     torRuntime.last_checked_at = now();
-    reconcileRunning = false;
   }
 }
 
@@ -782,7 +817,7 @@ function formatBytes(bytes) {
 function sendFile(res, filename, headers = {}) {
   const stat = statSync(filename);
   res.writeHead(200, { 'Content-Type': mimeFor(filename), 'Content-Length': stat.size, ...headers });
-  createReadStream(filename).pipe(res);
+  createReadStream(filename).on('error', () => res.destroy()).pipe(res);
 }
 
 function resolveSiteFile(root, relativePath) {
@@ -790,7 +825,7 @@ function resolveSiteFile(root, relativePath) {
   if (existsSync(target) && statSync(target).isDirectory()) {
     for (const index of ['index.html', 'index.htm', 'index']) {
       const candidate = path.join(target, index);
-      if (existsSync(candidate) && statSync(candidate).isFile()) return { target: candidate, directory: false };
+      if (existsSync(candidate) && lstatSync(candidate).isFile()) return { target: candidate, directory: false };
     }
     return { target, directory: true };
   }
@@ -815,7 +850,7 @@ function serveSite(req, res, site, relativePath, requestPath) {
   if (resolved.directory) {
     if (!site.directory_listing) {
       const errorPage = path.join(root, '404.html');
-      if (existsSync(errorPage)) return sendFile(res, errorPage, securityHeaders(site, errorPage));
+      if (existsSync(errorPage) && lstatSync(errorPage).isFile()) return sendFile(res, errorPage, securityHeaders(site, errorPage));
       return text(res, 404, 'Not found', 'text/plain; charset=utf-8', securityHeaders(site, ''));
     }
     const body = directoryPage(site, requestPath, target);
@@ -826,12 +861,12 @@ function serveSite(req, res, site, relativePath, requestPath) {
   if (!existsSync(target) || !statSync(target).isFile()) {
     if (site.spa_fallback && String(req.headers.accept || '').includes('text/html')) {
       const spaIndex = path.join(root, 'index.html');
-      if (existsSync(spaIndex)) target = spaIndex;
+      if (existsSync(spaIndex) && lstatSync(spaIndex).isFile()) target = spaIndex;
     }
   }
   if (!existsSync(target) || !statSync(target).isFile()) {
     const errorPage = path.join(root, '404.html');
-    if (existsSync(errorPage)) return sendFile(res, errorPage, securityHeaders(site, errorPage));
+    if (existsSync(errorPage) && lstatSync(errorPage).isFile()) return sendFile(res, errorPage, securityHeaders(site, errorPage));
     return text(res, 404, 'Not found', 'text/plain; charset=utf-8', securityHeaders(site, ''));
   }
   if (req.method === 'GET' && !isPreview && mimeFor(target).startsWith('text/html')) recordView(req, site.id);
@@ -1046,7 +1081,11 @@ async function handleApi(req, res, url) {
 
   if (url.pathname === '/api/settings' && req.method === 'GET') return json(res, 200, globalSettings());
   if (url.pathname === '/api/settings' && req.method === 'PATCH') {
-    const updated = updateGlobalSettings(await readJson(req));
+    const input = await readJson(req);
+    const updated = updateGlobalSettings(input);
+    if ('independent_onion_enabled' in input || 'onion_published_only' in input) {
+      await runOnionTask(reconcileOnionServices);
+    }
     return json(res, 200, updated);
   }
   if (url.pathname === '/api/settings/statistics/reset' && req.method === 'POST') {
@@ -1114,7 +1153,7 @@ async function handleApi(req, res, url) {
     const site = getSite(info.lastInsertRowid);
     writeTemplate(siteDir(site), site.template_id || 'portfolio', name);
     if (globalSettings().auto_create_onion && globalSettings().independent_onion_enabled && (!globalSettings().onion_published_only || site.published)) {
-      try { await createIndependentOnion(site.id, false); await reconcileOnionServices(); } catch {}
+      try { await runOnionTask(() => createIndependentOnion(site.id)); } catch {}
     }
     return json(res, 201, getSite(site.id));
   }
@@ -1147,7 +1186,9 @@ async function handleApi(req, res, url) {
         try { createBackup(site); cleanupBackups(globalSettings()); } catch {}
       }
       if (body.published === true && globalSettings().auto_create_onion && globalSettings().independent_onion_enabled && !onionForSite(site.id).created) {
-        try { await createIndependentOnion(site.id, false); } catch {}
+        try { await runOnionTask(() => createIndependentOnion(site.id)); } catch {}
+      } else if (body.published !== undefined && onionForSite(site.id).created) {
+        await runOnionTask(reconcileOnionServices);
       }
       if (body.domains !== undefined) setDomains(site.id, body.domains);
     } catch (error) {
@@ -1161,27 +1202,32 @@ async function handleApi(req, res, url) {
     const body = await readJson(req);
     const command = String(body.action || '').toLowerCase();
     try {
-      if (command === 'generate') await createIndependentOnion(site.id, false);
-      else if (command === 'regenerate') await createIndependentOnion(site.id, true);
-      else if (command === 'enable') await setIndependentOnionEnabled(site.id, true);
-      else if (command === 'disable') await setIndependentOnionEnabled(site.id, false);
-      else return json(res, 400, { error: 'Unknown Onion action' });
-      await reconcileOnionServices();
+      await runOnionTask(async () => {
+        if (command === 'generate') await createIndependentOnion(site.id);
+        else if (command === 'regenerate') await createIndependentOnion(site.id, true);
+        else if (command === 'enable') await setIndependentOnionEnabled(site.id, true);
+        else if (command === 'disable') await setIndependentOnionEnabled(site.id, false);
+        else throw clientError('Unknown Onion action');
+        await reconcileOnionServices();
+      });
       return json(res, 200, getSite(site.id));
     } catch (error) {
       return json(res, error.statusCode || 503, { error: error.message || 'The Onion address could not be updated' });
     }
   }
   if (!action && req.method === 'DELETE') {
-    const onion = db.prepare('SELECT * FROM onion_services WHERE site_id = ?').get(site.id);
-    if (onion?.hostname) {
-      rememberRetiredOnion(onion.hostname);
-      await removeOnionService(onion.hostname).catch(() => {});
-    }
-    rmSync(onionKeyPath(site.id), { force: true });
-    rmSync(root, { recursive: true, force: true });
-    for (const backup of db.prepare('SELECT filename FROM backups WHERE site_id = ?').all(site.id)) rmSync(path.join(BACKUPS_DIR, backup.filename), { force: true });
-    db.prepare('DELETE FROM sites WHERE id = ?').run(site.id);
+    await runOnionTask(async () => {
+      closeSiteSocket(site.id);
+      const onion = db.prepare('SELECT * FROM onion_services WHERE site_id = ?').get(site.id);
+      if (onion?.hostname) {
+        rememberRetiredOnion(onion.hostname);
+        await removeOnionService(onion.hostname).catch(() => {});
+      }
+      rmSync(onionKeyPath(site.id), { force: true });
+      rmSync(root, { recursive: true, force: true });
+      for (const backup of db.prepare('SELECT filename FROM backups WHERE site_id = ?').all(site.id)) rmSync(path.join(BACKUPS_DIR, backup.filename), { force: true });
+      db.prepare('DELETE FROM sites WHERE id = ?').run(site.id);
+    });
     return json(res, 200, { ok: true });
   }
 
@@ -1327,8 +1373,8 @@ const requestHandler = async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const host = normalizeDomain(req.headers.host || '');
 
-    const independentOnionSite = getSiteByIndependentOnionHost(host);
-    if (independentOnionSite) return serveSite(req, res, independentOnionSite, url.pathname.replace(/^\//, ''), url.pathname);
+    const independent = db.prepare('SELECT site_id FROM onion_services WHERE hostname = ? AND enabled = 1').get(host);
+    if (independent) return serveIndependentSite(req, res, independent.site_id, host);
     if (isBlockedIndependentOnionHost(host)) return text(res, 410, 'This Onion website is disabled or no longer available.');
 
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
@@ -1361,7 +1407,13 @@ const requestHandler = async (req, res) => {
 };
 
 const server = http.createServer(requestHandler);
-const onionSocketServer = TOR_SITE_SOCKET ? http.createServer(requestHandler) : null;
+try { cleanSiteSockets(); }
+catch (error) {
+  if (error.code !== 'ENOENT') console.warn('[pages] Could not clean stale site sockets:', error.code);
+}
+if (!parseStoredSetting('restore_onion_on_startup')) {
+  db.exec("UPDATE onion_services SET enabled = 0, state = 'disabled' WHERE enabled = 1");
+}
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[pages] Pages ${APP_VERSION} listening on 0.0.0.0:${PORT}`);
@@ -1370,32 +1422,26 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[pages] Local address: ${LOCAL_HOST ? `http://${LOCAL_HOST}:${PUBLIC_PORT}` : 'not configured'}`);
   console.log(`[pages] Umbrel Onion address: ${ONION_HOST || 'not available'}`);
   console.log(`[pages] Managed Tor control socket: ${TOR_CONTROL_SOCKET}`);
-  console.log(`[pages] Managed Onion target: ${TOR_ONION_TARGET}`);
-  if (onionSocketServer && TOR_SITE_SOCKET) {
-    mkdirSync(path.dirname(TOR_SITE_SOCKET), { recursive: true });
-    rmSync(TOR_SITE_SOCKET, { force: true });
-    onionSocketServer.listen(TOR_SITE_SOCKET, () => {
-      chmodSync(TOR_SITE_SOCKET, 0o660);
-      console.log(`[pages] Onion website socket: ${TOR_SITE_SOCKET}`);
-      reconcileOnionServices();
-    });
-  } else {
-    reconcileOnionServices();
-  }
+  runOnionTask(reconcileOnionServices);
 });
 
-const onionReconcileTimer = setInterval(reconcileOnionServices, TOR_RECONCILE_INTERVAL_MS);
+let scheduled = false;
+const onionReconcileTimer = setInterval(() => {
+  if (scheduled) return;
+  scheduled = true;
+  runOnionTask(reconcileOnionServices).finally(() => { scheduled = false; });
+}, TOR_RECONCILE_INTERVAL_MS);
 onionReconcileTimer.unref();
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => {
+  process.once(signal, () => {
     clearInterval(onionReconcileTimer);
-    const finish = () => {
-      if (TOR_SITE_SOCKET) rmSync(TOR_SITE_SOCKET, { force: true });
+    closeSiteSockets();
+    server.close(async () => {
+      await onionQueue;
+      closeSiteSockets();
       db.close();
       process.exit(0);
-    };
-    if (onionSocketServer) onionSocketServer.close(() => server.close(finish));
-    else server.close(finish);
+    });
   });
 }

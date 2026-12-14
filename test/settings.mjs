@@ -14,7 +14,7 @@ const port = await new Promise((resolve, reject) => {
 });
 const child = spawn(process.execPath, ['--no-warnings', 'server.mjs'], {
   cwd: root,
-  env: { ...process.env, PORT: String(port), DATA_DIR: temp, PAGES_DISABLE_AUTH: 'true', APP_HIDDEN_SERVICE: '', DEVICE_DOMAIN_NAME: 'umbrel.local', TOR_CONTROL_SOCKET: path.join(temp, 'missing.sock'), TOR_CONTROL_COOKIE: path.join(temp, 'missing.cookie'), TOR_ONION_TARGET: '127.0.0.1:3000' },
+  env: { ...process.env, PORT: String(port), DATA_DIR: temp, PAGES_DISABLE_AUTH: 'true', APP_HIDDEN_SERVICE: '', DEVICE_DOMAIN_NAME: 'umbrel.local', TOR_CONTROL_SOCKET: path.join(temp, 'missing.sock'), TOR_CONTROL_COOKIE: path.join(temp, 'missing.cookie'), TOR_SITE_SOCKET_DIR: path.join(temp, 'sockets') },
   stdio: ['ignore', 'pipe', 'pipe']
 });
 const base = `http://127.0.0.1:${port}`;

@@ -32,7 +32,6 @@ services:
       PAGES_HIDDEN_SERVICE: ""
       TOR_CONTROL_SOCKET: "/tor-control/control"
       TOR_CONTROL_COOKIE: "/tor-control/control.authcookie"
-      TOR_ONION_TARGET: "unix:/site-socket/pages.sock"
       TOR_SITE_SOCKET_DIR: "/site-socket"
       MAX_UPLOAD_BYTES: "104857600"
       MAX_EXTRACTED_BYTES: "524288000"
