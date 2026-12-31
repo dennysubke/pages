@@ -814,9 +814,10 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
 }
 
-function sendFile(res, filename, headers = {}) {
+function sendFile(res, filename, headers = {}, status = 200) {
   const stat = statSync(filename);
-  res.writeHead(200, { 'Content-Type': mimeFor(filename), 'Content-Length': stat.size, ...headers });
+  res.writeHead(status, { 'Content-Type': mimeFor(filename), 'Content-Length': stat.size, ...headers });
+  if (res.req.method === 'HEAD') return res.end();
   createReadStream(filename).on('error', () => res.destroy()).pipe(res);
 }
 
@@ -850,7 +851,7 @@ function serveSite(req, res, site, relativePath, requestPath) {
   if (resolved.directory) {
     if (!site.directory_listing) {
       const errorPage = path.join(root, '404.html');
-      if (existsSync(errorPage) && lstatSync(errorPage).isFile()) return sendFile(res, errorPage, securityHeaders(site, errorPage));
+      if (existsSync(errorPage) && lstatSync(errorPage).isFile()) return sendFile(res, errorPage, securityHeaders(site, errorPage), 404);
       return text(res, 404, 'Not found', 'text/plain; charset=utf-8', securityHeaders(site, ''));
     }
     const body = directoryPage(site, requestPath, target);
@@ -866,17 +867,11 @@ function serveSite(req, res, site, relativePath, requestPath) {
   }
   if (!existsSync(target) || !statSync(target).isFile()) {
     const errorPage = path.join(root, '404.html');
-    if (existsSync(errorPage) && lstatSync(errorPage).isFile()) return sendFile(res, errorPage, securityHeaders(site, errorPage));
+    if (existsSync(errorPage) && lstatSync(errorPage).isFile()) return sendFile(res, errorPage, securityHeaders(site, errorPage), 404);
     return text(res, 404, 'Not found', 'text/plain; charset=utf-8', securityHeaders(site, ''));
   }
   if (req.method === 'GET' && !isPreview && mimeFor(target).startsWith('text/html')) recordView(req, site.id);
-  const headers = securityHeaders(site, target);
-  if (req.method === 'HEAD') {
-    const stat = statSync(target);
-    res.writeHead(200, { 'Content-Type': mimeFor(target), 'Content-Length': stat.size, ...headers });
-    return res.end();
-  }
-  return sendFile(res, target, headers);
+  return sendFile(res, target, securityHeaders(site, target));
 }
 
 function collectFiles(root, current = '', depth = 0) {

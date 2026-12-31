@@ -182,7 +182,7 @@ try {
 
   const health = await fetch(`${base}/api/health`).then((response) => response.json());
   assert.equal(health.ok, true);
-  assert.equal(health.version, '0.1.3');
+  assert.equal(health.version, '0.1.4');
   assert.equal(health.onion_available, true);
   assert.equal(health.managed_tor_available, true);
   assert.equal(health.managed_tor_state, 'ready');
@@ -190,7 +190,7 @@ try {
   assert.equal(existsSync(siteSocket), false);
 
   const system = await fetch(`${base}/api/system`).then((response) => response.json());
-  assert.equal(system.version, '0.1.3');
+  assert.equal(system.version, '0.1.4');
   assert.equal(system.access.local_origin, 'http://umbrel.local:8377');
   assert.equal(system.access.onion_origin, `http://${onionHost}`);
   assert.equal(system.access.onion_available, true);
@@ -245,6 +245,20 @@ try {
   assert.equal(activeOnions.size, 2);
   assert.equal((await fetch(base + '/api/system').then(res => res.json())).managed_tor.active_services, 2);
   assert.equal(existsSync(siteSocket), false);
+
+  // The socket binding selects the error page even with another site's Host.
+  const secondRoot = path.join(dataDir, 'sites', String(second.id));
+  const errorBody = '<h1>Second Site not found</h1>';
+  writeFileSync(path.join(secondRoot, '404.html'), errorBody);
+  mkdirSync(path.join(secondRoot, 'empty'));
+  for (const route of ['/missing', '/empty/']) {
+    for (const method of ['GET', 'HEAD']) {
+      const response = await requestSite(secondPath, firstHost, route, method);
+      assert.equal(response.status, 404);
+      assert.equal(response.body, method === 'HEAD' ? '' : errorBody);
+    }
+  }
+  assert.equal((await requestSite(secondPath, firstHost, '/admin')).body, 'Not found');
 
   for (const host of [firstHost, secondHost, onionHost, 'localhost', 'example.invalid']) {
     const siteA = await requestSite(firstPath, host);

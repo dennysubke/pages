@@ -1,7 +1,7 @@
 // Runs inside the web container. All identities and credentials are disposable.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { get } from 'node:http';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { get, request } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const mode = process.argv[2];
@@ -37,6 +37,9 @@ if (mode === 'seed') {
   const saved = [];
   for (const name of names) {
     const site = await api('sites', { name, slug: name.toLowerCase(), template: 'portfolio' });
+    const root = '/data/sites/' + site.id;
+    mkdirSync(root + '/empty');
+    writeFileSync(root + '/404.html', '<h1>' + name + ' – missing</h1>');
     const data = await api('sites/' + site.id + '/onion', { action: 'generate' });
     saved.push(data.independent_onion.hostname);
   }
@@ -65,6 +68,23 @@ if (mode === 'seed') {
     let owner;
     await waitFor(async () => (owner = await read('localhost')) !== -1);
     for (const host of saved) assert.equal(await read(host), owner);
+    // Tor binds each site to its own socket. A foreign Host must never
+    // select another site's content, even on an error path.
+    const expected = '<h1>' + names[owner] + ' – missing</h1>';
+    for (const path of ['/missing', '/empty/']) {
+      for (const method of ['GET', 'HEAD']) {
+        const headers = { Host: saved[1 - owner], Accept: 'text/html' };
+        const response = await new Promise((resolve, reject) => {
+          request({ socketPath, path, method, headers, agent: false }, resolve).on('error', reject).end();
+        });
+        const chunks = [];
+        for await (const chunk of response) chunks.push(chunk);
+        assert.equal(response.statusCode, mode === 'previous' ? 200 : 404);
+        assert.equal(response.headers['content-length'], String(Buffer.byteLength(expected)));
+        assert.equal(response.headers['x-content-type-options'], 'nosniff');
+        assert.equal(Buffer.concat(chunks).toString(), method === 'HEAD' ? '' : expected);
+      }
+    }
     found.add(owner);
   }
   assert.equal(found.size, 2);

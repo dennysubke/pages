@@ -1,4 +1,4 @@
-# Pages 0.1.3 on Umbrel
+# Pages 0.1.4 on Umbrel
 
 ## Install or update
 
@@ -10,7 +10,7 @@ The app uses the Umbrel app proxy, a web container and the existing Tor sidecar.
 
 ## Package maintainers
 
-Use the web image and multi-platform digest from the [Pages release](https://github.com/dennysubke/pages/releases/tag/v0.1.3). The compatible Tor sidecar remains `dennysubke/pages-tor:0.1.2`. Keep both images pinned to their multi-platform digests.
+Use the web image and multi-platform digest from the [Pages release](https://github.com/dennysubke/pages/releases/tag/v0.1.4). The compatible Tor sidecar remains `dennysubke/pages-tor:0.1.2`. Keep both images pinned to their multi-platform digests.
 
 Keep the existing volume mounts, including `/site-socket` in both containers. Tor mounts this directory read-only. The web service needs write access. Both processes run with UID and GID 1000. Keep `TOR_SITE_SOCKET_DIR=/site-socket` and remove the obsolete `TOR_ONION_TARGET` variable.
 
@@ -23,7 +23,7 @@ docker build -t pages:test .
 bash test/upgrade.sh pages:test
 ```
 
-The upgrade check uses disposable volumes and an offline Tor container. It creates two websites in 0.1.2, upgrades the web container with Tor still running, then restarts both services and verifies the addresses and site content.
+The upgrade check uses disposable volumes and an offline Tor container. It creates two websites in 0.1.2, reproduces the custom error page bug in 0.1.3, then verifies GET and HEAD on both site sockets after the update and after restarting both services. The same Onion addresses and site content must survive each step.
 
 ## Verify the installation
 

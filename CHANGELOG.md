@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.4] - 2026-12-31
+
+### Fixed
+
+- Pages now returns HTTP 404 when serving a custom `404.html` for a missing file or an unlisted directory without an index. GET returns the custom page and HEAD returns its headers without a body. Successful SPA fallbacks still return HTTP 200.
+
 ## [0.1.3] - 2026-12-14
 
 ### Privacy
